@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Cari SPKLU + Tempat Nunggu</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header>
+    <h1>⚡ Cari SPKLU</h1>
+    <p>SPKLU dalam radius 5 km, plus kafe, taman, dan coworking dalam 1 km jalan kaki.</p>
+    <div class="actions">
+      <button id="btn-locate">📍 Pakai lokasi saya</button>
+      <span class="hint">atau klik peta untuk pilih titik</span>
+    </div>
+    <div id="status"></div>
+  </header>
+
+  <main>
+    <div id="map"></div>
+    <aside id="panel">
+      <section id="spklu-section">
+        <h2>SPKLU terdekat <small id="spklu-count"></small></h2>
+        <ul id="spklu-list" class="list"></ul>
+      </section>
+      <section id="wait-section" hidden>
+        <h2>Tempat nunggu dekat <span id="wait-title"></span></h2>
+        <div class="filters">
+          <label><input type="checkbox" value="cafe" checked /> ☕ Kafe</label>
+          <label><input type="checkbox" value="park" checked /> 🌳 Taman</label>
+          <label><input type="checkbox" value="coworking" checked /> 💻 Coworking</label>
+        </div>
+        <ul id="wait-list" class="list"></ul>
+      </section>
+    </aside>
+  </main>
+
+  <footer>
+    Data © <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap contributors</a>, via Overpass API.
+  </footer>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
