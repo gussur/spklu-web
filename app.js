@@ -1,44 +1,25 @@
 // Cari SPKLU + tempat menunggu
-// Sumber data: OpenStreetMap lewat Overpass API (gratis, tanpa API key).
+// Sumber data: Google Maps Platform (Maps JavaScript API + Places API (New)).
+// Data Google wajib ditampilkan di atas peta Google, jadi petanya juga Google Maps.
+
+const CFG = window.SPKLU_CONFIG || {};
 
 const SPKLU_RADIUS_M = 5000; // radius cari SPKLU dari posisi pengguna
 const WAIT_RADIUS_M = 1000;  // radius jalan kaki dari SPKLU
 const WALK_M_PER_MIN = 80;   // ~4,8 km/jam
 
-// Server Overpass publik; dicoba berurutan kalau ada yang sibuk.
-const OVERPASS_ENDPOINTS = [
-  'https://overpass-api.de/api/interpreter',
-  'https://overpass.kumi.systems/api/interpreter',
-  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
-];
-
-// Data SPKLU tambahan (opsional) untuk menambal yang belum ada di OSM.
+// Data SPKLU tambahan (opsional) untuk yang belum ada di Google Maps.
 const EXTRA_SPKLU_URL = 'data/spklu-extra.json';
 
+// Tiap kategori = 1 permintaan Nearby Search (maks. 20 hasil, diurutkan dari yang terdekat).
 const WAIT_CATEGORIES = {
-  cafe:      { label: 'Kafe',      emoji: '☕' },
-  park:      { label: 'Taman',     emoji: '🌳' },
-  coworking: { label: 'Coworking', emoji: '💻' },
+  cafe:      { label: 'Kafe',      emoji: '☕', types: ['cafe', 'coffee_shop'], max: 10 },
+  park:      { label: 'Taman',     emoji: '🌳', types: ['park'],                max: 10 },
+  coworking: { label: 'Coworking', emoji: '💻', types: ['coworking_space'],     max: 10 },
 };
 
-// ---------- Peta ----------
-const map = L.map('map').setView([-6.2, 106.816666], 12); // default Jakarta
-L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-  maxZoom: 19,
-  attribution: '&copy; OpenStreetMap',
-}).addTo(map);
-
-const userLayer = L.layerGroup().addTo(map);
-const spkluLayer = L.layerGroup().addTo(map);
-const waitLayer = L.layerGroup().addTo(map);
-
-const emojiIcon = (emoji) =>
-  L.divIcon({ className: 'emoji-icon', html: emoji, iconSize: [24, 24], iconAnchor: [12, 12] });
-
-// ---------- State ----------
-let currentSpklu = [];
-let currentWait = [];
-let selectedSpkluId = null;
+// Field "Pro" (kuota gratis 5.000/bulan). evChargeOptions menaikkan ke "Enterprise + Atmosphere".
+const BASE_FIELDS = ['id', 'displayName', 'location', 'formattedAddress', 'googleMapsURI', 'businessStatus'];
 
 // ---------- Util ----------
 const $ = (s) => document.querySelector(s);
@@ -66,77 +47,129 @@ function escapeHtml(s = '') {
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-async function overpass(query) {
-  let lastErr;
-  for (const url of OVERPASS_ENDPOINTS) {
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        body: 'data=' + encodeURIComponent(query),
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return (await res.json()).elements || [];
-    } catch (e) {
-      lastErr = e;
-    }
+// ---------- Memuat Google Maps ----------
+function loadGoogleMaps(key) {
+  if (window.google?.maps?.importLibrary) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    window.__spkluMapsReady = resolve;
+    const s = document.createElement('script');
+    s.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(key)}` +
+      '&v=weekly&loading=async&language=id&region=ID&callback=__spkluMapsReady';
+    s.async = true;
+    s.onerror = () => reject(new Error('Gagal memuat Google Maps'));
+    document.head.appendChild(s);
+  });
+}
+
+// Google memanggil fungsi ini kalau API key ditolak (salah, dibatasi, atau billing belum aktif).
+window.gm_authFailure = () =>
+  setStatus('API key Google Maps ditolak. Cek key, pembatasan domain, dan billing di Google Cloud Console.');
+
+let map, Place, SearchNearbyRankPreference, AdvancedMarkerElement;
+let userCircle = null;
+let walkCircle = null;
+let userMarker = null;
+let spkluMarkers = [];
+let waitMarkers = [];
+
+async function init() {
+  if (!CFG.GOOGLE_MAPS_API_KEY || CFG.GOOGLE_MAPS_API_KEY.startsWith('ISI_')) {
+    setStatus('API key Google Maps belum diisi di config.js.');
+    return;
   }
-  throw lastErr;
+  try {
+    await loadGoogleMaps(CFG.GOOGLE_MAPS_API_KEY);
+    const [{ Map }, places, marker] = await Promise.all([
+      google.maps.importLibrary('maps'),
+      google.maps.importLibrary('places'),
+      google.maps.importLibrary('marker'),
+    ]);
+    ({ Place, SearchNearbyRankPreference } = places);
+    ({ AdvancedMarkerElement } = marker);
+
+    map = new Map($('#map'), {
+      center: { lat: -6.2, lng: 106.816666 }, // default Jakarta
+      zoom: 12,
+      mapId: CFG.MAP_ID || 'DEMO_MAP_ID',
+      clickableIcons: false,
+      streetViewControl: false,
+      mapTypeControl: false,
+    });
+    map.addListener('click', (e) => searchFrom(e.latLng.lat(), e.latLng.lng()));
+  } catch (e) {
+    console.error(e);
+    setStatus('Gagal memuat Google Maps. Cek koneksi dan API key.');
+  }
 }
 
-// Ambil koordinat dari node / way / relation (pakai "out center").
-const coordOf = (el) => (el.type === 'node' ? [el.lat, el.lon] : [el.center?.lat, el.center?.lon]);
-
-// ---------- SPKLU ----------
-function describeSockets(tags) {
-  const map = {
-    'socket:type2': 'Type 2 (AC)',
-    'socket:type2_combo': 'CCS2 (DC)',
-    'socket:chademo': 'CHAdeMO (DC)',
-    'socket:gb_dc': 'GB/T DC',
-    'socket:gb_ac': 'GB/T AC',
-  };
-  return Object.entries(map)
-    .filter(([k]) => tags[k] && tags[k] !== 'no')
-    .map(([k, label]) => (/^\d+$/.test(tags[k]) ? `${label} ×${tags[k]}` : label));
+function emojiMarker(lat, lng, emoji, title, onClick) {
+  const el = document.createElement('div');
+  el.className = 'emoji-icon';
+  el.textContent = emoji;
+  const m = new AdvancedMarkerElement({ map, position: { lat, lng }, content: el, title });
+  if (onClick) m.addListener('gmp-click', onClick);
+  return m;
 }
 
-async function fetchSpklu(lat, lon) {
-  const q = `[out:json][timeout:25];
-    nwr["amenity"="charging_station"](around:${SPKLU_RADIUS_M},${lat},${lon});
-    out center tags;`;
-  const els = await overpass(q);
+const clearMarkers = (arr) => { arr.forEach((m) => { m.map = null; }); arr.length = 0; };
 
-  const fromOsm = els
-    // buang charger khusus motor/sepeda kalau ditandai eksplisit
-    .filter((el) => el.tags?.motorcar !== 'no')
-    .map((el) => {
-      const [la, lo] = coordOf(el);
-      const t = el.tags || {};
+function drawCircle(old, lat, lng, radius, color, fillOpacity) {
+  if (old) old.setMap(null);
+  return new google.maps.Circle({
+    map, center: { lat, lng }, radius,
+    strokeColor: color, strokeWeight: 2, fillColor: color, fillOpacity, clickable: false,
+  });
+}
+
+// ---------- Places ----------
+async function nearby(lat, lng, radius, types, max, extraFields = []) {
+  const { places } = await Place.searchNearby({
+    fields: [...BASE_FIELDS, ...extraFields],
+    locationRestriction: { center: { lat, lng }, radius },
+    includedTypes: types,
+    maxResultCount: max,
+    rankPreference: SearchNearbyRankPreference.DISTANCE,
+    language: 'id',
+    region: 'id',
+  });
+  return (places || [])
+    .filter((p) => p.location && p.businessStatus !== 'CLOSED_PERMANENTLY')
+    .map((p) => {
+      const la = p.location.lat();
+      const lo = p.location.lng();
       return {
-        id: `osm-${el.type}-${el.id}`,
-        name: t.name || t.operator || 'SPKLU (tanpa nama)',
-        operator: t.operator || t.brand || '',
-        sockets: describeSockets(t),
-        capacity: t.capacity || '',
-        hours: t.opening_hours || '',
+        id: p.id,
+        name: p.displayName || '(tanpa nama)',
+        address: p.formattedAddress || '',
+        url: p.googleMapsURI || '',
+        temporarilyClosed: p.businessStatus === 'CLOSED_TEMPORARILY',
+        ev: p.evChargeOptions || null,
         lat: la, lon: lo,
-        source: 'OSM',
+        dist: haversine(lat, lng, la, lo),
       };
     });
+}
 
-  const extra = await loadExtraSpklu();
-  const all = [...fromOsm];
-  for (const s of extra) {
-    // hindari duplikat: anggap sama kalau jaraknya < 50 m dari data OSM
-    if (!all.some((o) => haversine(o.lat, o.lon, s.lat, s.lon) < 50)) all.push(s);
-  }
+function connectorLabel(type = '') {
+  const t = String(type).toUpperCase();
+  if (t.includes('CCS_COMBO_2')) return 'CCS2';
+  if (t.includes('CCS_COMBO_1')) return 'CCS1';
+  if (t.includes('CHADEMO')) return 'CHAdeMO';
+  if (t.includes('TYPE_2')) return 'Type 2';
+  if (t.includes('GB_T') || t.includes('GBT')) return 'GB/T';
+  if (t.includes('J1772')) return 'J1772';
+  if (t.includes('TESLA')) return 'Tesla';
+  return 'Lainnya';
+}
 
-  return all
-    .filter((s) => s.lat != null)
-    .map((s) => ({ ...s, dist: haversine(lat, lon, s.lat, s.lon) }))
-    .filter((s) => s.dist <= SPKLU_RADIUS_M)
-    .sort((a, b) => a.dist - b.dist);
+function describeEv(ev) {
+  if (!ev?.connectorAggregations?.length) return [];
+  return ev.connectorAggregations.map((c) => {
+    const kw = c.maxChargeRateKw ? ` ${Math.round(c.maxChargeRateKw)} kW` : '';
+    const n = c.count ? ` ×${c.count}` : '';
+    const avail = c.availableCount != null ? ` (${c.availableCount} kosong)` : '';
+    return `${connectorLabel(c.type)}${kw}${n}${avail}`;
+  });
 }
 
 let extraCache = null;
@@ -145,7 +178,7 @@ async function loadExtraSpklu() {
   try {
     const res = await fetch(EXTRA_SPKLU_URL);
     extraCache = res.ok ? (await res.json()).map((s, i) => ({
-      id: `extra-${i}`, sockets: [], capacity: '', hours: '', operator: '', source: 'manual', ...s,
+      id: `extra-${i}`, address: '', url: '', ev: null, sockets: [], source: 'manual', ...s,
     })) : [];
   } catch {
     extraCache = [];
@@ -153,53 +186,53 @@ async function loadExtraSpklu() {
   return extraCache;
 }
 
-// ---------- Tempat menunggu ----------
-function categorize(tags) {
-  if (tags.office === 'coworking' || tags.amenity === 'coworking_space') return 'coworking';
-  if (tags.leisure === 'park' || tags.leisure === 'garden') return 'park';
-  if (tags.amenity === 'cafe') return 'cafe';
-  return null;
+async function fetchSpklu(lat, lng) {
+  const fromGoogle = await nearby(lat, lng, SPKLU_RADIUS_M,
+    ['electric_vehicle_charging_station'], 20, CFG.INCLUDE_EV_DETAILS ? ['evChargeOptions'] : []);
+  const all = fromGoogle.map((s) => ({ ...s, sockets: describeEv(s.ev) }));
+
+  for (const s of await loadExtraSpklu()) {
+    // anggap duplikat kalau jaraknya < 50 m dari hasil Google
+    if (all.some((o) => haversine(o.lat, o.lon, s.lat, s.lon) < 50)) continue;
+    const dist = haversine(lat, lng, s.lat, s.lon);
+    if (dist <= SPKLU_RADIUS_M) all.push({ ...s, dist });
+  }
+  return all.sort((a, b) => a.dist - b.dist);
 }
 
-async function fetchWaitingPlaces(lat, lon) {
-  const r = WAIT_RADIUS_M;
-  const q = `[out:json][timeout:25];
-    (
-      nwr["amenity"="cafe"](around:${r},${lat},${lon});
-      nwr["leisure"="park"]["name"](around:${r},${lat},${lon});
-      nwr["leisure"="garden"]["access"!="private"]["name"](around:${r},${lat},${lon});
-      nwr["office"="coworking"](around:${r},${lat},${lon});
-      nwr["amenity"="coworking_space"](around:${r},${lat},${lon});
-    );
-    out center tags;`;
-  const els = await overpass(q);
-  return els
-    .map((el) => {
-      const [la, lo] = coordOf(el);
-      const t = el.tags || {};
-      return {
-        id: `${el.type}-${el.id}`,
-        category: categorize(t),
-        name: t.name || '(tanpa nama)',
-        hours: t.opening_hours || '',
-        wifi: t.internet_access && t.internet_access !== 'no',
-        lat: la, lon: lo,
-        dist: haversine(lat, lon, la, lo),
-      };
-    })
-    .filter((p) => p.category && p.lat != null && p.dist <= r)
-    .sort((a, b) => a.dist - b.dist);
+async function fetchWaitingPlaces(lat, lng) {
+  const entries = Object.entries(WAIT_CATEGORIES);
+  const results = await Promise.allSettled(
+    entries.map(([, c]) => nearby(lat, lng, WAIT_RADIUS_M, c.types, c.max)));
+
+  const seen = new Set();
+  const out = [];
+  results.forEach((r, i) => {
+    if (r.status !== 'fulfilled') return console.warn(entries[i][0], r.reason);
+    for (const p of r.value) {
+      if (seen.has(p.id)) continue; // satu tempat bisa punya beberapa tipe
+      seen.add(p.id);
+      out.push({ ...p, category: entries[i][0] });
+    }
+  });
+  if (!out.length && results.every((r) => r.status === 'rejected')) throw results[0].reason;
+  return out.sort((a, b) => a.dist - b.dist);
 }
+
+// ---------- State ----------
+let currentSpklu = [];
+let currentWait = [];
+let selectedSpkluId = null;
 
 // ---------- Render ----------
 function renderSpklu(list) {
-  spkluLayer.clearLayers();
+  clearMarkers(spkluMarkers);
   $('#spklu-count').textContent = `(${list.length})`;
   const ul = $('#spklu-list');
   ul.innerHTML = '';
 
   if (!list.length) {
-    ul.innerHTML = `<li class="empty">Tidak ada SPKLU tercatat dalam ${SPKLU_RADIUS_M / 1000} km.
+    ul.innerHTML = `<li class="empty">Tidak ada SPKLU dalam ${SPKLU_RADIUS_M / 1000} km.
       Coba geser titik, atau tambahkan data di <code>${EXTRA_SPKLU_URL}</code>.</li>`;
     return;
   }
@@ -210,18 +243,16 @@ function renderSpklu(list) {
     li.innerHTML = `
       <div class="name">⚡ ${escapeHtml(s.name)}</div>
       <div class="meta">${fmtDist(s.dist)}${s.operator ? ' · ' + escapeHtml(s.operator) : ''}
-        ${s.sockets.length ? '<br>🔌 ' + s.sockets.map(escapeHtml).join(', ') : ''}
+        ${s.temporarilyClosed ? ' · ⚠️ tutup sementara' : ''}
+        ${s.address ? '<br>' + escapeHtml(s.address) : ''}
+        ${s.sockets?.length ? '<br>🔌 ' + s.sockets.map(escapeHtml).join(', ') : ''}
         ${s.hours ? '<br>🕒 ' + escapeHtml(s.hours) : ''}</div>
-      <a href="${gmapsDir(s.lat, s.lon)}" target="_blank" rel="noopener">Rute ke sini ↗</a>`;
-    li.addEventListener('click', (e) => {
-      if (e.target.tagName !== 'A') selectSpklu(s);
-    });
+      <a href="${gmapsDir(s.lat, s.lon)}" target="_blank" rel="noopener">Rute ke sini ↗</a>
+      ${s.url ? ` · <a href="${escapeHtml(s.url)}" target="_blank" rel="noopener">Lihat di Google Maps ↗</a>` : ''}`;
+    li.addEventListener('click', (e) => { if (e.target.tagName !== 'A') selectSpklu(s); });
     ul.appendChild(li);
 
-    L.marker([s.lat, s.lon], { icon: emojiIcon('⚡') })
-      .bindTooltip(s.name)
-      .on('click', () => selectSpklu(s))
-      .addTo(spkluLayer);
+    spkluMarkers.push(emojiMarker(s.lat, s.lon, '⚡', s.name, () => selectSpklu(s)));
   }
 }
 
@@ -229,21 +260,15 @@ function activeCategories() {
   return [...document.querySelectorAll('.filters input:checked')].map((i) => i.value);
 }
 
-function drawWalkCircle() {
-  const s = currentSpklu.find((x) => x.id === selectedSpkluId);
-  if (s) L.circle([s.lat, s.lon], { radius: WAIT_RADIUS_M, color: '#ffc107', weight: 2, fillOpacity: 0.06 }).addTo(waitLayer);
-}
-
 function renderWait() {
-  waitLayer.clearLayers();
-  drawWalkCircle();
+  clearMarkers(waitMarkers);
   const cats = activeCategories();
   const list = currentWait.filter((p) => cats.includes(p.category));
   const ul = $('#wait-list');
   ul.innerHTML = '';
 
   if (!list.length) {
-    ul.innerHTML = `<li class="empty">Belum ada tempat yang tercatat dalam ${WAIT_RADIUS_M} m.</li>`;
+    ul.innerHTML = `<li class="empty">Belum ada tempat yang ketemu dalam ${WAIT_RADIUS_M} m.</li>`;
     return;
   }
 
@@ -253,40 +278,43 @@ function renderWait() {
     li.innerHTML = `
       <div class="name">${c.emoji} ${escapeHtml(p.name)}</div>
       <div class="meta">${c.label} · ${fmtDist(p.dist)} · ±${walkMin(p.dist)} menit jalan kaki
-        ${p.wifi ? ' · 📶 Wi-Fi' : ''}
-        ${p.hours ? '<br>🕒 ' + escapeHtml(p.hours) : ''}</div>
-      <a href="${gmapsDir(p.lat, p.lon, 'walking')}" target="_blank" rel="noopener">Jalan ke sini ↗</a>`;
+        ${p.temporarilyClosed ? ' · ⚠️ tutup sementara' : ''}
+        ${p.address ? '<br>' + escapeHtml(p.address) : ''}</div>
+      <a href="${gmapsDir(p.lat, p.lon, 'walking')}" target="_blank" rel="noopener">Jalan ke sini ↗</a>
+      ${p.url ? ` · <a href="${escapeHtml(p.url)}" target="_blank" rel="noopener">Lihat di Google Maps ↗</a>` : ''}`;
     li.addEventListener('click', (e) => {
-      if (e.target.tagName !== 'A') map.setView([p.lat, p.lon], 17);
+      if (e.target.tagName !== 'A') { map.panTo({ lat: p.lat, lng: p.lon }); map.setZoom(17); }
     });
     ul.appendChild(li);
 
-    L.marker([p.lat, p.lon], { icon: emojiIcon(c.emoji) })
-      .bindTooltip(`${p.name} · ${fmtDist(p.dist)}`)
-      .addTo(waitLayer);
+    waitMarkers.push(emojiMarker(p.lat, p.lon, c.emoji, `${p.name} · ${fmtDist(p.dist)}`));
   }
 }
 
 // ---------- Alur ----------
-async function searchFrom(lat, lon) {
-  userLayer.clearLayers();
+async function searchFrom(lat, lng) {
+  if (!map) return;
   selectedSpkluId = null;
   currentWait = [];
-  waitLayer.clearLayers();
+  clearMarkers(waitMarkers);
+  if (walkCircle) { walkCircle.setMap(null); walkCircle = null; }
   $('#wait-section').hidden = true;
 
-  L.marker([lat, lon], { icon: emojiIcon('🚗') }).bindTooltip('Posisi Anda').addTo(userLayer);
-  L.circle([lat, lon], { radius: SPKLU_RADIUS_M, color: '#0f5132', weight: 1, fillOpacity: 0.04 }).addTo(userLayer);
-  map.fitBounds(L.latLng(lat, lon).toBounds(SPKLU_RADIUS_M * 2));
+  if (userMarker) userMarker.map = null;
+  userMarker = emojiMarker(lat, lng, '🚗', 'Posisi Anda');
+  userCircle = drawCircle(userCircle, lat, lng, SPKLU_RADIUS_M, '#0f5132', 0.04);
+  map.fitBounds(userCircle.getBounds());
 
   setStatus('Mencari SPKLU…');
   try {
-    currentSpklu = await fetchSpklu(lat, lon);
+    currentSpklu = await fetchSpklu(lat, lng);
     renderSpklu(currentSpklu);
-    setStatus(`Ketemu ${currentSpklu.length} SPKLU. Pilih salah satu untuk lihat tempat nunggu.`);
+    setStatus(currentSpklu.length
+      ? `Ketemu ${currentSpklu.length} SPKLU. Pilih salah satu untuk lihat tempat nunggu.`
+      : 'Tidak ada SPKLU dalam radius 5 km.');
   } catch (e) {
     console.error(e);
-    setStatus('Gagal mengambil data SPKLU. Server Overpass mungkin sibuk, coba lagi sebentar.');
+    setStatus('Gagal mengambil data SPKLU dari Google. Cek API key dan apakah Places API (New) sudah aktif.');
   }
 }
 
@@ -295,9 +323,9 @@ async function selectSpklu(s) {
   document.querySelectorAll('#spklu-list li').forEach((li) =>
     li.classList.toggle('active', li.dataset.id === s.id));
 
-  waitLayer.clearLayers();
-  drawWalkCircle();
-  map.fitBounds(L.latLng(s.lat, s.lon).toBounds(WAIT_RADIUS_M * 2.2));
+  clearMarkers(waitMarkers);
+  walkCircle = drawCircle(walkCircle, s.lat, s.lon, WAIT_RADIUS_M, '#e0a800', 0.08);
+  map.fitBounds(walkCircle.getBounds());
 
   $('#wait-section').hidden = false;
   $('#wait-title').textContent = s.name;
@@ -325,7 +353,7 @@ $('#btn-locate').addEventListener('click', () => {
   );
 });
 
-map.on('click', (e) => searchFrom(e.latlng.lat, e.latlng.lng));
-
 document.querySelectorAll('.filters input').forEach((i) =>
   i.addEventListener('change', () => { if (selectedSpkluId) renderWait(); }));
+
+init();

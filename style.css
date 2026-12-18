@@ -21,7 +21,7 @@ main { flex: 1; display: grid; grid-template-columns: 1fr 380px; min-height: 0; 
 .filters { display: flex; gap: 10px; font-size: .88rem; margin-bottom: 8px; flex-wrap: wrap; }
 .empty { color: #6b7280; font-size: .88rem; }
 footer { font-size: .75rem; padding: 6px 14px; color: #6b7280; }
-.emoji-icon { font-size: 22px; line-height: 22px; text-align: center; }
+.emoji-icon { font-size: 24px; line-height: 1; filter: drop-shadow(0 1px 1px rgba(0,0,0,.35)); cursor: pointer; }
 @media (max-width: 800px) {
   main { grid-template-columns: 1fr; }
   #map { min-height: 45vh; }

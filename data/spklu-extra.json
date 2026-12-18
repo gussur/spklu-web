@@ -1,10 +1,1 @@
-[
-  {
-    "name": "CONTOH - hapus atau ganti dengan data asli",
-    "operator": "PLN",
-    "lat": -6.2250,
-    "lon": 106.8000,
-    "sockets": ["CCS2 (DC)", "Type 2 (AC)"],
-    "hours": "24/7"
-  }
-]
+[]
